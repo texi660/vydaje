@@ -1,7 +1,7 @@
 // Nejdřív síť, aby se nová verze ukázala hned. Bez internetu nebo při pomalém spojení se použije uložená kopie.
-const CACHE = 'vydaje-1';
+const CACHE = 'vydaje-2';
 const FILES = ['./', 'app.js', 'styles.css', 'manifest.webmanifest', 'data/rates.json', 'icons/icon-180.png', 'icons/icon-192.png',
-  'lib/table.js', 'lib/statement.js', 'lib/categories.js', 'lib/rates.js', 'lib/summary.js', 'lib/store.js', 'lib/demo.js'];
+  'lib/table.js', 'lib/statement.js', 'lib/categories.js', 'lib/rates.js', 'lib/summary.js', 'lib/store.js', 'lib/demo.js', 'lib/icons.js'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));

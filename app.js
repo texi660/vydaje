@@ -1,20 +1,25 @@
 import { readTable } from './lib/table.js';
 import { readStatement, parseAmount, fold } from './lib/statement.js';
-import { CATEGORIES, byId, categorize, ruleKey, merchantKey } from './lib/categories.js';
+import { CATEGORIES, byId, categorize, ruleKey } from './lib/categories.js';
 import { makeConverter } from './lib/rates.js';
-import { summarize, compareToPrevious, shiftMonth, monthOf } from './lib/summary.js';
+import { summarize, compareToPrevious, shiftMonth, monthOf, cumulative, daysLeft } from './lib/summary.js';
 import * as store from './lib/store.js';
-import { demoTransactions, DEMO_RATES } from './lib/demo.js';
+import { demoTransactions, DEMO_RATES, DEMO_BUDGETS } from './lib/demo.js';
+import { icon, svg } from './lib/icons.js';
 
 const $ = (id) => document.getElementById(id);
 const localToday = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-
 const state = {
-  view: 'prehled', month: monthOf(localToday()), list: [], settings: {}, rates: {}, convert: null,
-  demo: false, query: '', category: '', allMonths: false, shown: 150,
+  view: 'prehled', month: monthOf(localToday()), list: [], settings: {}, rates: {}, convert: makeConverter({}),
+  demo: false, query: '', category: '', account: '', allMonths: false, shown: 120, chart: 'mesic', scroll: {},
+};
+const ACCOUNTS = {
+  revolut: { name: 'Revolut', icon: 'credit-card', color: '#3b5bdb' },
+  sporitelna: { name: 'Spořitelna', icon: 'landmark', color: '#1f6fb5' },
+  rucne: { name: 'Hotovost', icon: 'wallet', color: '#12875a' },
 };
 
 // ---------- pomocné ----------
@@ -23,37 +28,47 @@ function h(tag, props, ...children) {
   for (const [k, v] of Object.entries(props || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'width') el.style.width = v;
-    else if (k === 'height') el.style.height = v;
+    else if (k === 'css') for (const [name, value] of Object.entries(v)) el.style.setProperty(name, value);
     else if (k in el && k !== 'list') el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
-  el.append(...children.flat().filter((c) => c != null && c !== false));
+  el.append(...children.flat(3).filter((c) => c != null && c !== false));
   return el;
 }
 const formats = {};
 function money(cents, currency = 'CZK', exact = currency !== 'CZK') {
   const key = currency + exact;
   try {
-    formats[key] ??= new Intl.NumberFormat('cs-CZ', { style: 'currency', currency, minimumFractionDigits: exact ? 2 : 0, maximumFractionDigits: exact ? 2 : 0 });
-    return formats[key].format(cents / 100);
+    formats[key] ??= new Intl.NumberFormat('cs-CZ', { style: 'currency', currency, currencyDisplay: 'narrowSymbol', minimumFractionDigits: exact ? 2 : 0, maximumFractionDigits: exact ? 2 : 0 });
+    return formats[key].format(cents / 100).replace(/^-/, '−');
   } catch { return `${(cents / 100).toFixed(2)} ${currency}`; }
 }
+// Haléře ukazujeme jen tam, kde nějaké jsou.
+const amountOf = (t) => money(t.amount, t.currency, t.currency !== 'CZK' || t.amount % 100 !== 0);
 const asDate = (iso) => new Date(`${iso}T12:00:00`);
+const capital = (s) => s[0].toUpperCase() + s.slice(1);
 const monthName = (m, withYear = true) => asDate(`${m}-01`).toLocaleDateString('cs-CZ', withYear ? { month: 'long', year: 'numeric' } : { month: 'long' });
-const dayName = (d) => asDate(d).toLocaleDateString('cs-CZ', { weekday: 'long', day: 'numeric', month: 'long' });
-const shortDay = (d) => asDate(d).toLocaleDateString('cs-CZ', { day: 'numeric', month: 'numeric' });
+function dayName(d) {
+  const today = localToday();
+  if (d === today) return 'Dnes';
+  const y = asDate(today); y.setDate(y.getDate() - 1);
+  if (asDate(d).toDateString() === y.toDateString()) return 'Včera';
+  return capital(asDate(d).toLocaleDateString('cs-CZ', { weekday: 'long', day: 'numeric', month: 'numeric' }));
+}
 const plural = (n, one, few, many) => `${n.toLocaleString('cs-CZ')} ${n === 1 ? one : n > 1 && n < 5 ? few : many}`;
-const SOURCES = { revolut: 'Revolut', sporitelna: 'Spořitelna', rucne: 'Ručně' };
+const badge = ({ icon: name, color }, className = '') => h('span', { className: `badge ${className}`, css: { '--c': color } }, icon(name));
+const label = (c) => c.short || c.name;
 
 let toastTimer;
 function toast(text) {
-  $('toast').textContent = text;
-  $('toast').className = 'on';
+  const el = $('toast');
+  el.textContent = text;
+  // Jako popover se ukáže i nad otevřeným panelem.
+  if (el.showPopover) { if (el.matches(':popover-open')) el.hidePopover(); el.showPopover(); }
+  requestAnimationFrame(() => (el.className = 'on'));
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($('toast').className = ''), 3500);
 }
-
 async function persist(changed = [], settings = false) {
   if (state.demo) return true;
   try {
@@ -65,191 +80,369 @@ async function persist(changed = [], settings = false) {
     return false;
   }
 }
+async function saveSettings(change) {
+  const before = state.settings;
+  state.settings = { ...before, ...change };
+  if (await persist([], true)) return true;
+  state.settings = before;
+  return false;
+}
 
 // ---------- přehled ----------
+const firstMonth = () => monthOf(state.list.reduce((m, t) => (t.date < m ? t.date : m), localToday()));
+function moveMonth(by) {
+  const next = shiftMonth(state.month, by);
+  if (next < firstMonth() || next > monthOf(localToday())) return;
+  go({ month: next }, by > 0 ? 'next' : 'prev');
+}
+const monthBar = () => h('div', { className: 'monthbar' },
+  h('button', { className: 'round', 'aria-label': 'Předchozí měsíc', disabled: state.month <= firstMonth(), onclick: () => moveMonth(-1) }, icon('chevron-left')),
+  h('h1', {}, capital(monthName(state.month))),
+  h('button', { className: 'round', 'aria-label': 'Další měsíc', disabled: state.month >= monthOf(localToday()), onclick: () => moveMonth(1) }, icon('chevron-right')));
+
+const demoBar = () => state.demo && h('div', { className: 'demobar' }, h('span', {}, 'Ukázka s vymyšlenými daty'), h('button', { onclick: endDemo }, 'Ukončit'));
+const card = (title, action, ...body) => h('section', {}, (title || action) && h('div', { className: 'head' }, h('h2', {}, title), action), h('div', { className: 'card' }, ...body));
+
+function donut(s) {
+  const total = s.categories.reduce((n, c) => n + c.czk, 0);
+  const ring = svg('svg', { viewBox: '0 0 200 200', 'aria-hidden': 'true' }, svg('circle', { cx: 100, cy: 100, r: 84, class: 'ring' }));
+  const length = 2 * Math.PI * 84;
+  const parts = s.categories.filter((c) => c.czk / total >= 0.03);
+  const rest = total - parts.reduce((n, c) => n + c.czk, 0);
+  let at = 0;
+  for (const c of [...parts, ...(rest > 0 ? [{ czk: rest, color: 'var(--rest)' }] : [])]) {
+    const size = (c.czk / total) * length;
+    const gap = parts.length > 1 ? 3 : 0;
+    const arc = svg('circle', { cx: 100, cy: 100, r: 84, class: 'arc', 'stroke-dasharray': `${Math.max(1, size - gap)} ${length}`, 'stroke-dashoffset': -at });
+    arc.style.stroke = c.color;
+    ring.append(arc);
+    at += size;
+  }
+  return ring;
+}
+
 function overview() {
-  const s = summarize(state.list, state.month, state.convert);
+  if (!state.list.length) return [h('main', {}, h('h1', { className: 'title' }, 'Přehled'), welcome())];
   const today = localToday();
+  const s = summarize(state.list, state.month, state.convert);
   const diff = compareToPrevious(state.list, state.month, today, state.convert);
-  const currencies = Object.entries(s.byCurrency).filter(([, v]) => v).sort((a, b) => b[1] - a[1]);
-  const first = state.list.reduce((m, t) => (t.date < m ? t.date : m), today);
+  const pct = diff && Math.round(Math.abs(diff.change) * 100);
+  const other = Object.entries(s.byCurrency).filter(([c, v]) => c !== 'CZK' && v > 0);
+  const accounts = Object.keys(ACCOUNTS).filter((id) => id !== 'rucne' || state.list.some((t) => t.source === id));
+  const latest = state.list.filter((t) => monthOf(t.date) === state.month).sort(newest).slice(0, 4);
 
-  const head = h('header', { className: 'hero' },
-    state.demo && h('div', { className: 'demo' }, 'Ukázka s vymyšlenými daty', h('button', { onclick: endDemo }, 'Ukončit')),
-    h('div', { className: 'months' },
-      h('button', { 'aria-label': 'Předchozí měsíc', disabled: state.month <= monthOf(first), onclick: () => go({ month: shiftMonth(state.month, -1) }) }, '‹'),
-      h('h1', {}, monthName(state.month)),
-      h('button', { 'aria-label': 'Další měsíc', disabled: state.month >= monthOf(today), onclick: () => go({ month: shiftMonth(state.month, 1) }) }, '›')),
-    h('p', { className: 'label' }, 'Utraceno'),
-    h('p', { className: 'total' }, money(s.spent)),
-    diff && h('p', { className: 'diff' }, comparison(diff)),
-    currencies.length > 1 && h('p', { className: 'currencies' }, currencies.map(([c, v]) => h('span', {}, money(v, c)))),
-    s.income > 0 && h('dl', {},
-      h('div', {}, h('dt', {}, 'Příjem'), h('dd', {}, money(s.income))),
-      h('div', {}, h('dt', {}, s.income >= s.spent ? 'Zbývá' : 'Chybí'), h('dd', {}, money(Math.abs(s.income - s.spent))))));
+  const hero = h('div', { className: 'hero' }, h('div', { className: 'donut' }, donut(s),
+    h('div', { className: 'center' }, h('span', {}, 'Utraceno'), h('strong', { className: 'num' }, money(s.spent)),
+      diff && h('small', { className: diff.change > 0 && pct ? 'up' : 'down' }, pct ? `${diff.change > 0 ? '+' : '−'}${pct} %` : 'beze změny'))),
+    diff && h('p', { className: 'muted' }, diff.day ? `Srovnání s útratou do ${diff.day}. ${+diff.previous.slice(5)}.` : `Srovnání s předchozím měsícem`),
+    h('dl', {},
+      h('div', {}, h('dt', {}, 'Příjmy'), h('dd', { className: 'num' }, money(s.income))),
+      h('div', {}, h('dt', {}, 'Rozdíl'), h('dd', { className: 'num' }, money(s.income - s.spent)))),
+    other.length > 0 && h('p', { className: 'muted' }, 'V útratě je i ', other.map(([c, v], i) => [i ? ' a ' : '', h('b', { className: 'num' }, money(v, c))])));
+  swipe(hero, moveMonth);
 
-  if (!state.list.length) return [head, welcome()];
-
-  const max = s.categories[0]?.czk || 1;
-  const unsorted = s.byCategory.ostatni > 0;
-  return [head, h('main', {},
-    s.missingRate > 0 && h('p', { className: 'note' }, `V součtu chybí ${plural(s.missingRate, 'pohyb', 'pohyby', 'pohybů')}, protože k ${s.missingRate === 1 ? 'němu' : 'nim'} není kurz ČNB.`),
-    needsBackup() && h('button', { className: 'note', onclick: backup }, 'Od poslední zálohy přibyla data. ', h('b', {}, 'Zálohovat teď')),
-    h('section', {}, h('h2', {}, 'Za co'),
-      s.categories.length ? h('div', { className: 'bars' }, s.categories.map((c) =>
-        h('button', { onclick: () => go({ view: 'pohyby', category: c.id, query: '', allMonths: false }) },
-          h('span', {}, c.name), h('span', { className: 'num' }, money(c.czk)),
-          h('i', { className: 'track' }, h('i', { width: `${Math.max(1.5, (c.czk / max) * 100)}%` })))))
-        : h('p', { className: 'muted' }, 'V tomhle měsíci zatím žádná útrata není.'),
-      unsorted && h('p', { className: 'muted' }, 'Klepni na Nezařazené a přiřaď kategorie. Příště se stejný obchod zařadí sám.'),
-      s.withdrawn > 0 && h('p', { className: 'muted' }, `Z bankomatu vybráno ${money(s.withdrawn)}, ručně zapsáno ${money(s.cashSpent)}. Výběr se do útraty nepočítá, zapisuj proto hotovostní nákupy.`)),
-    trend(today),
-    s.expenses.length > 0 && h('section', {}, h('h2', {}, 'Největší výdaje'), h('div', { className: 'rows' }, s.expenses.slice(0, 5).map((t) => row(t, true)))))];
+  return [h('main', {}, demoBar(), monthBar(), hero,
+    s.missingRate > 0 && h('p', { className: 'note' }, `V součtu chybí ${plural(s.missingRate, 'pohyb', 'pohyby', 'pohybů')} v cizí měně, protože zatím není kurz ČNB.`),
+    needsBackup() && h('button', { className: 'note', onclick: backup }, 'Máš nezálohovaná data. ', h('b', {}, 'Zálohovat')),
+    h('div', { className: 'accounts' }, accounts.map((id) => {
+      const mine = summarize(state.list.filter((t) => t.source === id), state.month, state.convert);
+      return h('button', { className: 'account', onclick: () => openMovements({ account: id }) }, badge(ACCOUNTS[id]), h('span', {}, ACCOUNTS[id].name), h('b', { className: 'num' }, money(mine.spent)));
+    })),
+    card('Kategorie', null, s.categories.length ? s.categories.map((c) => {
+      const share = Math.round((c.czk / s.categories.reduce((n, x) => n + x.czk, 0)) * 100);
+      return h('button', { className: 'row', onclick: () => openMovements({ category: c.id }) }, badge(c),
+        h('span', { className: 'what' }, h('b', {}, c.name), h('i', { className: 'bar' }, h('i', { css: { width: `${Math.max(2, (c.czk / s.categories[0].czk) * 100)}%`, background: c.color } }))),
+        h('span', { className: 'sum num' }, h('b', {}, money(c.czk)), h('small', {}, `${share || '<1'} %`)));
+    }) : h('p', { className: 'empty' }, 'Tenhle měsíc zatím bez útraty.')),
+    s.withdrawn > 0 && h('p', { className: 'foot' }, `Z bankomatu vybráno ${money(s.withdrawn)}, hotově zapsáno ${money(s.cashSpent)}. Výběr se do útraty nepočítá.`),
+    progress(today),
+    latest.length > 0 && card('Poslední pohyby', h('button', { className: 'link', onclick: () => openMovements({}) }, 'Všechny'), latest.map(row)))];
 }
 
-function comparison({ change, day, previous }) {
-  const pct = Math.round(Math.abs(change) * 100);
-  const what = day ? `ke ${day}. ${+previous.slice(5)}.` : monthName(previous, false);
-  if (!pct) return `Stejně jako ${what}`;
-  return `O ${pct} % ${change > 0 ? 'víc' : 'míň'} než ${what}`;
+function progress(today) {
+  const tabs = h('div', { className: 'segmented small' }, [['mesic', 'Měsíc'], ['pulrok', '6 měsíců']].map(([id, text]) =>
+    h('button', { 'aria-pressed': String(state.chart === id), onclick: () => go({ chart: id }) }, text)));
+  return card('Vývoj', tabs, state.chart === 'mesic' ? monthChart(today) : halfYear(today));
 }
-
-function trend(today) {
+function monthChart(today) {
+  const running = state.month === monthOf(today);
+  const now = cumulative(state.list, state.month, state.convert, running ? +today.slice(8) : undefined);
+  const before = cumulative(state.list, shiftMonth(state.month, -1), state.convert);
+  const days = Math.max(before.length, cumulative([], state.month, state.convert).length);
+  const max = Math.max(...now, ...before, 1) * 1.06;
+  const point = (v, i) => [(i / (days - 1)) * 100, 100 - (Math.max(0, v) / max) * 100];
+  const path = (list) => list.map((v, i) => `${i ? 'L' : 'M'}${point(v, i).map((n) => n.toFixed(2)).join(' ')}`).join('');
+  const line = (d, cls) => svg('path', { d, class: cls, 'vector-effect': 'non-scaling-stroke' });
+  const dot = h('i', { className: 'dot' });
+  const rule = h('i', { className: 'rule' });
+  const text = h('p', { className: 'reading' });
+  const show = (i) => {
+    const k = Math.max(0, Math.min(now.length - 1, i));
+    const [x, y] = point(now[k], k);
+    dot.style.left = rule.style.left = `${x}%`;
+    dot.style.top = `${y}%`;
+    text.replaceChildren(h('span', {}, `Do ${k + 1}. dne `), h('b', { className: 'num' }, money(now[k])), before[k] > 0 ? h('span', { className: 'muted' }, ` minule ${money(before[Math.min(k, before.length - 1)])}`) : '');
+  };
+  const plot = h('div', { className: 'plot' },
+    svg('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' },
+      line(`${path(now)}L${point(0, now.length - 1)[0]} 100L0 100Z`, 'area'), line(path(before), 'before'), line(path(now), 'now')), rule, dot);
+  const scrub = (e) => { const r = plot.getBoundingClientRect(); plot.classList.add('active'); show(Math.round(((e.clientX - r.left) / r.width) * (days - 1))); };
+  const stop = () => { plot.classList.remove('active'); show(now.length - 1); };
+  plot.addEventListener('pointerdown', scrub);
+  plot.addEventListener('pointermove', (e) => (e.pointerType === 'mouse' || e.buttons) && scrub(e));
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((n) => plot.addEventListener(n, stop));
+  show(now.length - 1);
+  return h('div', { className: 'chart' }, text, plot, h('div', { className: 'axis' }, h('span', {}, '1.'), h('span', {}, `${Math.round(days / 2)}.`), h('span', {}, `${days}.`)),
+    h('div', { className: 'legend' }, h('span', { className: 'k-now' }, capital(monthName(state.month, false))), h('span', { className: 'k-before' }, capital(monthName(shiftMonth(state.month, -1), false)))));
+}
+function halfYear(today) {
   const months = Array.from({ length: 6 }, (_, i) => shiftMonth(monthOf(today), i - 5));
   const values = months.map((m) => summarize(state.list, m, state.convert).spent);
-  if (values.filter((v) => v > 0).length < 2) return null;
   const max = Math.max(...values, 1);
-  return h('section', {}, h('h2', {}, 'Posledních 6 měsíců'),
-    h('div', { className: 'columns' }, months.map((m, i) => h('button', {
-      'aria-label': `${monthName(m)}: ${money(values[i])}`, 'aria-pressed': String(m === state.month), onclick: () => go({ month: m }),
-    }, h('span', { className: 'num' }, values[i] > 0 ? `${Math.round(values[i] / 100000).toLocaleString('cs-CZ')}` : '0'),
-      h('i', { height: `${Math.max(0, values[i] / max) * 110}px` }),
-      h('span', {}, asDate(`${m}-01`).toLocaleDateString('cs-CZ', { month: 'short' }))))),
-    h('p', { className: 'muted' }, 'Útrata v tisících korun. Klepnutím otevřeš měsíc.'));
+  return h('div', { className: 'chart' }, h('div', { className: 'columns' }, months.map((m, i) => h('button', {
+    'aria-label': `${monthName(m)}: ${money(values[i])}`, 'aria-pressed': String(m === state.month), onclick: () => go({ month: m }),
+  }, h('span', { className: 'num' }, Math.max(0, values[i] / 100000).toLocaleString('cs-CZ', { maximumFractionDigits: 0 })), h('i', { css: { height: `${Math.max(2, (values[i] / max) * 120)}px` } }),
+  h('span', {}, asDate(`${m}-01`).toLocaleDateString('cs-CZ', { month: 'short' }))))), h('p', { className: 'muted' }, 'V tisících korun. Klepnutím otevřeš měsíc.'));
 }
 
-const welcome = () => h('main', {}, h('section', { className: 'welcome' },
-  h('h2', {}, 'Začni výpisem z banky'),
+const welcome = () => h('div', { className: 'welcome' },
+  h('div', { className: 'cluster' }, ['jidlo', 'doprava', 'restaurace', 'zabava', 'cestovani'].map((id) => badge(byId[id], 'big'))),
+  h('h2', {}, 'Zjisti, za co utrácíš'),
   h('p', {}, 'Nahraj výpis z Revolutu nebo ze spořitelny. Data zůstanou jen v tomhle telefonu.'),
-  h('button', { className: 'primary', onclick: pickFiles }, 'Nahrát výpisy'),
-  h('button', { onclick: startDemo }, 'Prohlédnout ukázku')));
+  h('button', { className: 'primary', onclick: pickFiles }, 'Nahrát výpis'),
+  h('button', { className: 'plain', onclick: startDemo }, 'Prohlédnout ukázku'));
 
 // ---------- pohyby ----------
-function row(t, withDay) {
+const newest = (a, b) => (b.date + b.time).localeCompare(a.date + a.time);
+function row(t) {
   const c = byId[t.category] || byId.ostatni;
   const czk = t.currency !== 'CZK' ? state.convert(t.amount, t.currency, t.date) : null;
-  return h('button', { className: `row ${c.kind}`, onclick: () => editSheet(t) },
-    h('span', { className: 'what' }, h('b', {}, t.title), h('small', {}, [c.name, withDay ? shortDay(t.date) : SOURCES[t.source]].join(' · '))),
-    h('span', { className: 'num' }, `${t.amount > 0 ? '+' : ''}${money(t.amount, t.currency, true)}`, czk !== null && h('small', {}, money(czk))));
+  return h('button', { className: `row ${c.kind}`, onclick: () => editSheet(t) }, badge(c),
+    h('span', { className: 'what' }, h('b', {}, t.title), h('small', {}, `${label(c)} · ${ACCOUNTS[t.source]?.name ?? ''}`)),
+    h('span', { className: 'sum num' }, h('b', {}, `${t.amount > 0 ? '+' : ''}${amountOf(t)}`), czk !== null && h('small', {}, money(czk))));
 }
+const openMovements = (change) => { state.scroll.pohyby = 0; go({ view: 'pohyby', category: '', account: '', query: '', allMonths: false, ...change }); };
 
 function filtered() {
   const q = fold(state.query);
-  return state.list.filter((t) =>
-    (state.allMonths || monthOf(t.date) === state.month) && (!state.category || t.category === state.category) &&
-    (!q || fold(`${t.title} ${t.note}`).includes(q)))
-    .sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
+  return state.list.filter((t) => (state.allMonths || monthOf(t.date) === state.month) && (!state.category || t.category === state.category) &&
+    (!state.account || t.source === state.account) && (!q || fold(`${t.title} ${t.note}`).includes(q))).sort(newest);
 }
-
 function movements() {
   const results = h('div', { id: 'results' });
   const fill = () => {
     const list = filtered();
     const days = [];
     for (const t of list.slice(0, state.shown)) {
-      if (days.at(-1)?.date !== t.date) days.push({ date: t.date, items: [] });
+      if (days.at(-1)?.date !== t.date) days.push({ date: t.date, items: [], sum: 0 });
       days.at(-1).items.push(t);
+      if (byId[t.category]?.kind === 'expense') days.at(-1).sum -= state.convert(t.amount, t.currency, t.date) ?? 0;
     }
-    results.replaceChildren(...(list.length ? [
-      ...days.map((d) => h('section', {}, h('h2', { className: 'day' }, dayName(d.date)), h('div', { className: 'rows' }, d.items.map((t) => row(t))))),
-      list.length > state.shown ? h('button', { onclick: () => { state.shown += 300; fill(); } }, `Zobrazit další (zbývá ${list.length - state.shown})`) : '',
-    ] : [h('p', { className: 'muted empty' }, 'Nic tu není. Zkus jiný měsíc nebo kategorii.')]));
+    results.replaceChildren(...(list.length ? [...days.map((d) => h('section', { className: 'day' }, h('div', { className: 'head' }, h('h2', {}, dayName(d.date)), d.sum !== 0 && h('span', { className: 'num' }, money(-d.sum))), h('div', { className: 'card' }, d.items.map(row)))),
+      list.length > state.shown ? h('button', { className: 'plain', onclick: () => { state.shown += 200; fill(); } }, 'Zobrazit starší') : '']
+      : [h('div', { className: 'nothing' }, icon('search'), h('b', {}, 'Žádné pohyby'), h('p', {}, state.list.length ? 'Zkus jiný měsíc nebo zruš filtr.' : 'Nahraj výpis nebo přidej výdaj tlačítkem plus.'))]));
   };
   fill();
-  const select = h('select', { id: 'filter', 'aria-label': 'Kategorie', onchange: (e) => { state.category = e.target.value; state.shown = 150; fill(); } },
-    h('option', { value: '' }, 'Všechny kategorie'), options(state.category));
-  return [h('main', { className: 'list' }, h('h1', {}, 'Pohyby'),
-    h('div', { className: 'filters' },
-      h('input', { id: 'search', type: 'search', placeholder: 'Hledat obchod', 'aria-label': 'Hledat obchod', value: state.query, oninput: (e) => { state.query = e.target.value; state.shown = 150; fill(); } }),
-      select,
-      h('div', { className: 'segmented' },
-        h('button', { 'aria-pressed': String(!state.allMonths), onclick: () => go({ allMonths: false }) }, monthName(state.month)),
-        h('button', { 'aria-pressed': String(state.allMonths), onclick: () => go({ allMonths: true }) }, 'Vše'))),
+  const present = new Set(state.list.map((t) => t.category));
+  const chip = (text, on, change, dot) => h('button', { className: 'chip', 'aria-pressed': String(on), onclick: () => go({ ...change, shown: 120 }) }, dot && h('i', { css: { background: dot } }), text);
+  const chips = h('div', { className: 'chips' }, chip('Vše', !state.category && !state.account, { category: '', account: '' }),
+    Object.entries(ACCOUNTS).map(([id, a]) => chip(a.name, state.account === id, { account: state.account === id ? '' : id })),
+    CATEGORIES.filter((c) => present.has(c.id)).map((c) => chip(label(c), state.category === c.id, { category: state.category === c.id ? '' : c.id }, c.color)));
+  queueMicrotask(() => requestAnimationFrame(() => { const on = [...chips.querySelectorAll('[aria-pressed=true]')].at(-1); if (on) chips.scrollLeft = on.offsetLeft - 90; }));
+  return [h('main', {}, demoBar(), h('h1', { className: 'title' }, 'Pohyby'),
+    h('label', { className: 'search' }, icon('search'), h('input', { id: 'search', type: 'search', placeholder: 'Hledat obchod', 'aria-label': 'Hledat obchod', value: state.query, oninput: (e) => { state.query = e.target.value; state.shown = 120; fill(); } })),
+    chips,
+    h('div', { className: 'period' }, state.allMonths ? h('h2', {}, 'Všechny měsíce') : monthBar(), h('button', { className: 'link', onclick: () => go({ allMonths: !state.allMonths }) }, state.allMonths ? 'Po měsících' : 'Celé období')),
     results)];
 }
 
-const GROUPS = { expense: 'Útrata', income: 'Příjem', transfer: 'Nepočítá se' };
-const options = (selected) => Object.entries(GROUPS).map(([kind, label]) => h('optgroup', { label },
-  CATEGORIES.filter((c) => c.kind === kind).map((c) => h('option', { value: c.id, selected: c.id === selected }, c.name))));
-
-// ---------- detail a ruční zápis ----------
-function openSheet(title, ...content) {
-  $('sheet').replaceChildren(h('div', { className: 'sheet-head' }, h('h2', {}, title), h('button', { 'aria-label': 'Zavřít', onclick: closeSheet }, '✕')), ...content);
-  if (!$('sheet').open) $('sheet').showModal();
+// ---------- rozpočty ----------
+function budgets() {
+  const today = localToday();
+  const s = summarize(state.list, monthOf(today), state.convert);
+  const limits = state.settings.budgets || {};
+  const left = daysLeft(today);
+  const item = (id, spent, look, name) => {
+    const limit = limits[id];
+    const rest = limit - spent;
+    return h('button', { className: 'budget', onclick: () => budgetSheet(id, name) }, h('div', { className: 'line' }, badge(look), h('b', {}, name), h('span', { className: 'num' }, `${money(spent)} z ${money(limit)}`)),
+      h('i', { className: 'bar' }, h('i', { css: { width: `${Math.min(100, Math.max(1, (spent / limit) * 100))}%`, background: rest < 0 ? 'var(--bad)' : 'var(--accent)' } })),
+      h('small', { className: rest < 0 ? 'over' : '' }, rest < 0 ? `Překročeno o ${money(-rest)}` : `Zbývá ${money(rest)}, tedy ${money(rest / left)} na den`));
+  };
+  const set = CATEGORIES.filter((c) => limits[c.id]);
+  const free = CATEGORIES.filter((c) => c.kind === 'expense' && !limits[c.id] && c.id !== 'ostatni');
+  return [h('main', {}, demoBar(), h('h1', { className: 'title' }, 'Rozpočty'), h('p', { className: 'subtitle' }, `${capital(monthName(monthOf(today)))}, ${left === 1 ? 'poslední den' : `zbývá ${plural(left, 'den', 'dny', 'dní')}`}`),
+    limits.celkem ? h('div', { className: 'card' }, item('celkem', s.spent, { icon: 'target', color: 'var(--accent)' }, 'Celkem')) :
+      h('button', { className: 'card promo', onclick: () => budgetSheet('celkem', 'Celkem') }, badge({ icon: 'target', color: 'var(--accent)' }), h('span', {}, h('b', {}, 'Nastavit měsíční rozpočet'), h('small', {}, 'Uvidíš, kolik můžeš utratit každý den do konce měsíce.'))),
+    set.length > 0 && card('Kategorie', null, set.map((c) => item(c.id, s.byCategory[c.id] || 0, c, c.name))),
+    free.length > 0 && card('Přidat rozpočet', null, h('div', { className: 'grid' }, free.map((c) => h('button', { onclick: () => budgetSheet(c.id, c.name) }, badge(c), h('span', {}, label(c)))))))];
 }
-const closeSheet = () => $('sheet').close();
-const field = (label, input) => h('label', {}, h('span', {}, label), input);
+function average(id) {
+  const months = [1, 2, 3].map((n) => summarize(state.list, shiftMonth(monthOf(localToday()), -n), state.convert)).filter((s) => s.count);
+  return months.length ? months.reduce((n, s) => n + (id === 'celkem' ? s.spent : s.byCategory[id] || 0), 0) / months.length : 0;
+}
+function budgetSheet(id, name) {
+  const current = state.settings.budgets?.[id];
+  const pad = keypad(current ? String(current / 100) : '');
+  const usual = Math.round(average(id) / 10000) * 10000;
+  const save = async (value) => {
+    const next = { ...state.settings.budgets };
+    if (value) next[id] = value; else delete next[id];
+    if (await saveSettings({ budgets: next })) { closeSheet(); render(); }
+  };
+  openSheet(`Rozpočet: ${name}`, { done: () => { const v = parseAmount(pad.value()); if (v > 0) save(v); else toast('Zadej částku.'); } },
+    h('div', { className: 'amount' }, pad.display, h('span', {}, 'Kč')),
+    usual > 0 && h('button', { className: 'chip center-chip', onclick: () => pad.set(String(usual / 100)) }, `Tvůj průměr ${money(usual)}`),
+    pad.keys, current && h('button', { className: 'plain bad', onclick: () => save(0) }, 'Zrušit rozpočet'));
+}
+
+// ---------- panel zespodu ----------
+let closing;
+function openSheet(title, { done, doneText = 'Hotovo', cancel = 'Zrušit' } = {}, ...content) {
+  const sheet = $('sheet');
+  const head = h('header', {}, h('i', { className: 'grab' }), h('button', { className: 'link', onclick: closeSheet }, cancel), h('h2', {}, title), done ? h('button', { className: 'link strong', onclick: done }, doneText) : h('span'));
+  dragToClose(head, sheet);
+  clearTimeout(closing);
+  sheet.classList.remove('closing');
+  sheet.style.transform = '';
+  sheet.setAttribute('aria-label', title);
+  sheet.replaceChildren(head, h('div', { className: 'body' }, ...content));
+  if (!sheet.open) sheet.showModal();
+}
+function closeSheet() {
+  const sheet = $('sheet');
+  if (!sheet.open || sheet.classList.contains('closing')) return;
+  sheet.classList.add('closing');
+  closing = setTimeout(() => { sheet.close(); sheet.classList.remove('closing'); sheet.style.transform = ''; }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220);
+}
+function dragToClose(handle, sheet) {
+  let from = null;
+  handle.addEventListener('pointerdown', (e) => { if (!e.target.closest('button')) { from = e.clientY; handle.setPointerCapture(e.pointerId); sheet.classList.add('dragging'); } });
+  handle.addEventListener('pointermove', (e) => { if (from !== null) sheet.style.transform = `translateY(${Math.max(0, e.clientY - from)}px)`; });
+  const end = (e) => {
+    if (from === null) return;
+    sheet.classList.remove('dragging');
+    if (e.type === 'pointerup' && e.clientY - from > 90) closeSheet(); else sheet.style.transform = '';
+    from = null;
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+}
+function swipe(el, run) {
+  let start = null;
+  el.addEventListener('touchstart', (e) => { start = e.touches.length === 1 ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    if (!start) return;
+    const dx = e.changedTouches[0].clientX - start[0];
+    const dy = e.changedTouches[0].clientY - start[1];
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.8) run(dx < 0 ? 1 : -1);
+    start = null;
+  }, { passive: true });
+}
+
+function keypad(initial) {
+  let value = initial.replace('.', ',');
+  const display = h('output', { className: 'num', 'aria-live': 'polite', 'aria-label': 'Částka' });
+  const draw = () => {
+    const [whole, part] = value.split(',');
+    display.textContent = (whole ? Number(whole).toLocaleString('cs-CZ') : '0') + (part !== undefined ? `,${part}` : '');
+    display.classList.toggle('zero', !value);
+    display.classList.toggle('long', value.length > 7);
+  };
+  const press = (key) => {
+    if (key === 'smaz') value = value.slice(0, -1);
+    else if (key === ',') value = value.includes(',') ? value : `${value || '0'},`;
+    else if (value.includes(',') ? value.split(',')[1].length < 2 : value.length < 8) value = value === '0' ? key : value + key;
+    draw();
+  };
+  const keys = h('div', { className: 'keys' }, ['1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '0', 'smaz'].map((k) =>
+    h('button', { type: 'button', 'aria-label': k === 'smaz' ? 'Smazat číslici' : k === ',' ? 'Desetinná čárka' : null, onclick: () => press(k) }, k === 'smaz' ? icon('delete') : k)));
+  draw();
+  return { display, keys, press, value: () => value, set: (v) => { value = v.replace('.', ','); draw(); } };
+}
+function categoryGrid(list, selected, onpick) {
+  const grid = h('div', { className: 'grid', role: 'radiogroup', 'aria-label': 'Kategorie' }, list.map((c) => h('button', {
+    type: 'button', role: 'radio', 'aria-checked': String(c.id === selected), onclick: (e) => {
+      grid.querySelectorAll('[aria-checked]').forEach((b) => b.setAttribute('aria-checked', String(b === e.currentTarget)));
+      onpick(c.id);
+    } }, badge(c), h('span', {}, label(c)))));
+  return grid;
+}
+
+// ---------- přidání a úprava ----------
+function manualSheet(t) {
+  let kind = t ? (byId[t.category].kind === 'income' ? 'income' : 'expense') : 'expense';
+  let category = t?.category || state.settings.lastCategory || 'jidlo';
+  let currency = t?.currency || 'CZK';
+  if (byId[category].kind !== kind) category = kind === 'income' ? 'prijem' : 'jidlo';
+  const pad = keypad(t ? String(Math.abs(t.amount) / 100) : '');
+  const slot = h('div');
+  const fill = () => slot.replaceChildren(categoryGrid(CATEGORIES.filter((c) => c.kind === kind && (c.id !== 'ostatni' || category === c.id)), category, (id) => (category = id)));
+  fill();
+  const kinds = h('div', { className: 'segmented' }, [['expense', 'Výdaj'], ['income', 'Příjem']].map(([id, text]) => h('button', { type: 'button', 'aria-pressed': String(kind === id), onclick: (e) => {
+    kind = id;
+    if (byId[category].kind !== kind) category = kind === 'income' ? 'prijem' : 'jidlo';
+    kinds.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === e.currentTarget)));
+    fill();
+  } }, text)));
+  const money3 = h('button', { type: 'button', className: 'currency', 'aria-label': 'Změnit měnu', onclick: () => { currency = { CZK: 'EUR', EUR: 'USD', USD: 'CZK' }[currency] || 'CZK'; money3.textContent = currency; } }, currency);
+  const title = h('input', { id: 'title', maxLength: 80, placeholder: 'Poznámka', 'aria-label': 'Poznámka', autocomplete: 'off', enterKeyHint: 'done', value: t && t.title !== byId[t.category].name ? t.title : '', onkeydown: (e) => e.key === 'Enter' && title.blur() });
+  const date = h('input', { id: 'date', type: 'date', 'aria-label': 'Datum', max: localToday(), value: t?.date || localToday() });
+  const save = async () => {
+    const value = parseAmount(pad.value());
+    if (!value) { toast('Zadej částku.'); return; }
+    if (!date.value) { toast('Vyber datum.'); return; }
+    const tx = {
+      id: t?.id || `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`, source: 'rucne', date: date.value, time: t?.time || new Date().toTimeString().slice(0, 8), note: '', hint: '',
+      amount: (kind === 'income' ? 1 : -1) * Math.abs(value), currency, title: title.value.trim() || byId[category].name, category,
+    };
+    if (kind === 'expense') state.settings = { ...state.settings, lastCategory: category };
+    if (!await persist([tx], true)) return;
+    state.list = [...state.list.filter((x) => x.id !== tx.id), tx];
+    closeSheet();
+    toast(`Uloženo: ${money(Math.abs(tx.amount), currency, tx.amount % 100 !== 0)}`);
+    go({ month: monthOf(tx.date) });
+  };
+  openSheet(t ? 'Upravit' : 'Nový pohyb', { done: save, doneText: 'Uložit' }, kinds, h('div', { className: 'amount' }, pad.display, money3), slot,
+    h('div', { className: 'details' }, h('label', {}, icon('pencil'), title), h('label', {}, icon('calendar'), date)), pad.keys,
+    t && h('button', { className: 'plain bad', onclick: async () => {
+      if (!state.demo) { try { await store.remove(t.id); } catch { toast('Smazání se nepovedlo.'); return; } }
+      state.list = state.list.filter((x) => x.id !== t.id);
+      closeSheet();
+      render();
+    } }, 'Smazat pohyb'));
+}
 
 function editSheet(t) {
   if (t.source === 'rucne') return manualSheet(t);
   const key = ruleKey(t);
   const same = state.list.filter((x) => x.id !== t.id && x.source !== 'rucne' && ruleKey(x) === key);
-  const select = h('select', { id: 'category' }, options(t.category));
-  const all = h('input', { type: 'checkbox', id: 'all', checked: true });
-  openSheet(t.title,
-    h('p', { className: 'sheet-amount num' }, money(t.amount, t.currency, true)),
-    h('p', { className: 'muted' }, [dayName(t.date), SOURCES[t.source], t.note].filter(Boolean).join(' · ')),
-    field('Kategorie', select),
-    h('label', { className: 'check' }, all, h('span', {}, `Zařadit tak vždy „${merchantKey(t.title)}“${same.length ? ` (i ${plural(same.length, 'další pohyb', 'další pohyby', 'dalších pohybů')})` : ''}`)),
-    h('button', {
-      className: 'primary', onclick: async () => {
-        const changed = all.checked ? [t, ...same] : [t];
-        const before = changed.map((x) => x.category);
-        const rules = state.settings.rules;
-        changed.forEach((x) => (x.category = select.value));
-        if (all.checked) state.settings.rules = { ...rules, [key]: select.value };
-        if (!await persist(changed, true)) { changed.forEach((x, i) => (x.category = before[i])); state.settings.rules = rules; return; }
-        closeSheet();
-        render();
-      },
-    }, 'Uložit'));
-}
-
-function manualSheet(t) {
-  const amount = h('input', { id: 'amount', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', required: true, value: t ? String(Math.abs(t.amount) / 100).replace('.', ',') : '' });
-  const currency = h('select', { id: 'currency', 'aria-label': 'Měna' }, ['CZK', 'EUR', 'USD'].map((c) => h('option', { selected: c === (t?.currency || 'CZK') }, c)));
-  const title = h('input', { id: 'title', maxLength: 80, placeholder: 'Třeba trh nebo oběd', value: t?.title || '' });
-  const category = h('select', { id: 'category' }, options(t?.category || 'jidlo'));
-  const date = h('input', { id: 'date', type: 'date', required: true, max: localToday(), value: t?.date || localToday() });
-  openSheet(t ? 'Upravit výdaj' : 'Nový výdaj', h('form', {
-    onsubmit: async (e) => {
-      e.preventDefault();
-      const value = parseAmount(amount.value);
-      if (!value) { toast('Zadej částku.'); amount.focus(); return; }
-      const sign = byId[category.value].kind === 'income' ? 1 : -1;
-      const tx = {
-        id: t?.id || `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`, source: 'rucne', date: date.value, time: t?.time || '', note: '', hint: '',
-        amount: sign * Math.abs(value), currency: currency.value, title: title.value.trim() || byId[category.value].name, category: category.value,
-      };
-      if (!await persist([tx])) return;
-      state.list = [...state.list.filter((x) => x.id !== tx.id), tx];
-      closeSheet();
-      toast('Uloženo');
-      go({ month: monthOf(tx.date) });
-    },
-  },
-  h('div', { className: 'amount' }, amount, currency), field('Za co', title), field('Kategorie', category), field('Datum', date),
-  h('button', { className: 'primary' }, 'Uložit'),
-  t && h('button', { type: 'button', className: 'danger', onclick: async () => {
-    if (!state.demo) { try { await store.remove(t.id); } catch { toast('Smazání se nepovedlo.'); return; } }
-    state.list = state.list.filter((x) => x.id !== t.id);
+  let category = t.category;
+  const always = h('input', { type: 'checkbox', id: 'all', checked: true });
+  const groups = t.amount > 0 ? [['Příjem', 'income'], ['Vratka výdaje', 'expense'], ['Nepočítat', 'transfer']] : [['Výdaj', 'expense'], ['Nepočítat', 'transfer']];
+  const body = h('div', {});
+  body.append(...groups.flatMap(([text, kind]) => [h('h3', {}, text), categoryGrid(CATEGORIES.filter((c) => c.kind === kind), category, (id) => {
+    category = id;
+    body.querySelectorAll('[aria-checked]').forEach((b) => b.dataset.id !== id && b.setAttribute('aria-checked', 'false'));
+  })]));
+  body.querySelectorAll('[role=radio]').forEach((b, i) => (b.dataset.id = groups.flatMap(([, kind]) => CATEGORIES.filter((c) => c.kind === kind))[i].id));
+  const save = async () => {
+    const changed = always.checked ? [t, ...same] : [t];
+    const before = changed.map((x) => x.category);
+    const rules = state.settings.rules;
+    changed.forEach((x) => (x.category = category));
+    if (always.checked) state.settings.rules = { ...rules, [key]: category };
+    if (!await persist(changed, true)) { changed.forEach((x, i) => (x.category = before[i])); state.settings.rules = rules; return; }
     closeSheet();
+    if (changed.length > 1) toast(`Zařazeno: ${plural(changed.length, 'pohyb', 'pohyby', 'pohybů')}`);
     render();
-  } }, 'Smazat')));
-  if (!t) amount.focus();
+  };
+  openSheet('Detail pohybu', { done: save }, h('div', { className: 'detail' }, badge(byId[t.category] || byId.ostatni, 'big'), h('strong', { className: 'num' }, amountOf(t)), h('b', {}, t.title),
+    h('small', {}, [asDate(t.date).toLocaleDateString('cs-CZ', { day: 'numeric', month: 'long', year: 'numeric' }), ACCOUNTS[t.source].name].join(' · ')), t.note && h('small', {}, t.note)),
+  h('label', { className: 'switch' }, h('span', {}, h('b', {}, 'Pamatovat si pro tenhle obchod'), h('small', {}, same.length ? `Změní i ${plural(same.length, 'další pohyb', 'další pohyby', 'dalších pohybů')}` : 'Použije se při dalším importu')), always), body);
 }
 
-// ---------- import a data ----------
+// ---------- import, záloha ----------
 const picker = (accept, multiple, run) => {
   const input = h('input', { type: 'file', accept, multiple, hidden: true, onchange: () => { run([...input.files]); input.remove(); } });
   document.body.append(input);
@@ -259,7 +452,6 @@ function pickFiles() {
   if (state.demo) { toast('Nejdřív ukonči ukázku.'); return; }
   picker('.csv,.xlsx,.xls,.txt,text/csv,text/plain,text/comma-separated-values,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', true, importFiles);
 }
-
 async function importFiles(files) {
   const known = new Map(state.list.map((t) => [t.id, t]));
   const added = [];
@@ -270,17 +462,16 @@ async function importFiles(files) {
       const fresh = s.transactions.filter((t) => !known.has(t.id));
       fresh.forEach((t) => { t.category = categorize(t, state.settings.rules, state.settings.ownName); known.set(t.id, t); added.push(t); });
       const transfers = fresh.filter((t) => byId[t.category].kind === 'transfer').length;
-      report.push(h('div', { className: 'result' }, h('b', {}, `${SOURCES[s.source]}: ${plural(fresh.length, 'nový pohyb', 'nové pohyby', 'nových pohybů')}`),
-        h('small', {}, [
-          s.transactions.length - fresh.length && `${s.transactions.length - fresh.length} už tu bylo`,
-          transfers && `${plural(transfers, 'převod nebo výběr', 'převody nebo výběry', 'převodů nebo výběrů')} mimo útratu`,
-          s.unfinished && `${s.unfinished} nedokončených vynecháno`,
-          s.unreadable && `${plural(s.unreadable, 'řádek', 'řádky', 'řádků')} nešlo přečíst`,
-        ].filter(Boolean).join(' · '))));
+      const detail = [
+        s.transactions.length - fresh.length && `${s.transactions.length - fresh.length} už tu bylo`,
+        transfers && `${plural(transfers, 'převod nebo výběr', 'převody nebo výběry', 'převodů nebo výběrů')} mimo útratu`,
+        s.unfinished && `${s.unfinished} nedokončených vynecháno`,
+        s.unreadable && `${plural(s.unreadable, 'řádek', 'řádky', 'řádků')} nešlo přečíst`].filter(Boolean).join(' · ');
+      report.push(h('div', { className: 'row static result' }, badge(ACCOUNTS[s.source]), h('span', { className: 'what wrap' }, h('b', {}, `${ACCOUNTS[s.source].name}: ${plural(fresh.length, 'nový pohyb', 'nové pohyby', 'nových pohybů')}`), detail && h('small', {}, detail))));
     } catch (e) {
       console.error(e);
-      report.push(h('div', { className: 'result bad' }, h('b', {}, `${file.name}: ${e.message || 'soubor nejde přečíst.'}`),
-        e.columns?.length > 0 && h('small', {}, `Sloupce v souboru: ${e.columns.join(', ')}`)));
+      report.push(h('div', { className: 'row static result' }, badge({ icon: 'x', color: 'var(--bad)' }), h('span', { className: 'what wrap' }, h('b', {}, file.name), h('small', {}, e.message || 'Soubor nejde přečíst.'),
+        e.columns?.length > 0 && h('small', { className: 'copy' }, `Sloupce: ${e.columns.join(', ')}`))));
     }
   }
   if (added.length) {
@@ -289,20 +480,15 @@ async function importFiles(files) {
     if (!await persist(added, true)) { state.settings = before; return; }
     state.list = [...state.list, ...added];
     navigator.storage?.persist?.();
-    state.month = monthOf(added.reduce((m, t) => (t.date > m ? t.date : m), ''));
-    state.view = 'prehled';
+    go({ view: 'prehled', month: monthOf(added.reduce((m, t) => (t.date > m ? t.date : m), '')) });
   }
-  render();
-  openSheet('Import hotový', ...report, added.length > 0 && h('button', { className: 'primary', onclick: () => { closeSheet(); backup(); } }, 'Uložit zálohu'), h('button', { onclick: closeSheet }, 'Zavřít'));
+  openSheet(added.length ? 'Import hotový' : 'Nic nového', { cancel: 'Zavřít' }, h('div', { className: 'card inner' }, report), added.length > 0 && h('button', { className: 'primary', onclick: () => { closeSheet(); backup(); } }, 'Uložit zálohu'));
 }
-
 const needsBackup = () => !state.demo && state.list.length > 0 && (state.settings.lastImport || 0) > (state.settings.lastBackup || 0);
-
 async function backup() {
   if (state.demo) { toast('Ukázku není potřeba zálohovat.'); return; }
-  const { rules, ownName, lastImport } = state.settings;
-  const data = JSON.stringify({ app: 'vydaje', version: 1, transactions: state.list, settings: { rules, ownName, lastImport } });
-  const file = new File([data], `vydaje-zaloha-${localToday()}.json`, { type: 'application/json' });
+  const { lastBackup, ...settings } = state.settings;
+  const file = new File([JSON.stringify({ app: 'vydaje', version: 1, transactions: state.list, settings })], `vydaje-zaloha-${localToday()}.json`, { type: 'application/json' });
   try {
     if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
     else {
@@ -314,103 +500,116 @@ async function backup() {
     if (e.name !== 'AbortError') toast('Zálohu se nepovedlo uložit.');
     return;
   }
-  state.settings.lastBackup = Date.now();
-  await persist([], true);
+  await saveSettings({ lastBackup: Date.now() });
   toast('Záloha předána k uložení');
   render();
 }
-
 const restore = () => picker('.json,application/json', false, async ([file]) => {
   let data;
   try {
     data = JSON.parse(await file.text());
-    const ok = (t) => t && typeof t.id === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && Number.isInteger(t.amount) && typeof t.title === 'string' && /^[A-Z]{3}$/.test(t.currency) && byId[t.category];
+    const ok = (t) => t && typeof t.id === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && typeof t.time === 'string' && Number.isInteger(t.amount) && typeof t.title === 'string' && /^[A-Z]{3}$/.test(t.currency) && byId[t.category] && ACCOUNTS[t.source];
     if (data.app !== 'vydaje' || !Array.isArray(data.transactions) || !data.transactions.every(ok)) throw new Error('tvar');
   } catch { toast('Tohle není záloha z téhle aplikace.'); return; }
-  confirmSheet('Obnovit ze zálohy?', `Záloha obsahuje ${plural(data.transactions.length, 'pohyb', 'pohyby', 'pohybů')} a nahradí všechno, co je teď v telefonu (${plural(state.list.length, 'pohyb', 'pohyby', 'pohybů')}).`, 'Obnovit', async () => {
+  confirmSheet('Obnovit zálohu?', `V záloze je ${plural(data.transactions.length, 'pohyb', 'pohyby', 'pohybů')}. Nahradí všechno, co je teď v telefonu (${plural(state.list.length, 'pohyb', 'pohyby', 'pohybů')}).`, 'Obnovit', async () => {
     const settings = { ...data.settings, lastBackup: Date.now() };
     await store.replaceAll(data.transactions, settings);
     Object.assign(state, { list: data.transactions, settings });
   });
 });
-
 function confirmSheet(title, text, action, run) {
-  openSheet(title, h('p', {}, text),
-    h('button', { className: 'danger', onclick: async () => {
-      try { await run(); toast('Hotovo'); } catch (e) { console.error(e); toast('Nepovedlo se to, data zůstala beze změny.'); }
-      closeSheet();
-      render();
-    } }, action),
-    h('button', { onclick: closeSheet }, 'Zrušit'));
+  openSheet(title, {}, h('p', { className: 'question' }, text), h('button', { className: 'primary danger', onclick: async () => {
+    try { await run(); toast('Hotovo'); } catch (e) { console.error(e); toast('Nepovedlo se to, data zůstala beze změny.'); }
+    closeSheet();
+    render();
+  } }, action));
 }
 
-function dataView() {
+// ---------- více ----------
+function more() {
   const last = Object.keys(state.rates).sort().at(-1);
-  const name = h('input', { id: 'own', autocomplete: 'name', value: state.settings.ownName || '', onchange: async () => {
-    state.settings.ownName = name.value.trim();
-    const changed = state.demo ? [] : state.list.filter((t) => ['ostatni', 'prijem'].includes(t.category) && categorize(t, state.settings.rules, state.settings.ownName) === 'prevod');
-    changed.forEach((t) => (t.category = 'prevod'));
-    if (await persist(changed, true)) toast(changed.length ? `Jako převod označeno: ${changed.length}` : 'Uloženo');
-  } });
-  return [h('main', { className: 'list' }, h('h1', {}, 'Výpisy a data'),
-    h('section', {}, h('h2', {}, 'Nahrát výpisy'),
-      h('p', {}, h('b', {}, 'Revolut: '), 'Účty, vyber měnu, Více, Výpis, formát Excel. Zopakuj pro každou měnu.'),
-      h('p', {}, h('b', {}, 'Spořitelna: '), 'v George na webu otevři historii účtu a exportuj seznam transakcí do CSV.'),
-      h('p', { className: 'muted' }, 'Můžeš vybrat víc souborů najednou. Co už tu je, se podruhé nepřidá.'),
-      h('button', { className: 'primary', onclick: pickFiles }, 'Vybrat soubory')),
-    h('section', {}, h('h2', {}, 'Tvoje jméno'),
-      field('Jak je uvedené u účtu', name),
-      h('p', { className: 'muted' }, 'Platby na tohle jméno se berou jako převod mezi vlastními účty, ne jako útrata.')),
-    h('section', {}, h('h2', {}, 'Záloha'),
-      h('p', {}, 'Data jsou jen v tomhle telefonu. Zálohu si ulož třeba do iCloudu, bez ní je po ztrátě telefonu nebo smazání aplikace neobnovíš.'),
-      h('p', { className: 'muted' }, state.settings.lastBackup ? `Poslední záloha: ${new Date(state.settings.lastBackup).toLocaleDateString('cs-CZ')}` : 'Zatím žádná záloha.'),
-      h('button', { onclick: backup }, 'Uložit zálohu'),
-      h('button', { onclick: () => (state.demo ? toast('Nejdřív ukonči ukázku.') : restore()) }, 'Obnovit ze zálohy')),
-    h('section', {}, h('h2', {}, 'Kurzy ČNB'),
-      h('p', { className: 'muted' }, state.demo ? 'Ukázka počítá s vymyšlenými kurzy.' : last ? `Poslední kurz je z ${asDate(last).toLocaleDateString('cs-CZ')}.` : 'Kurzy se zatím nenačetly. Eura a dolary proto nejsou v korunovém součtu.')),
-    h('section', {}, h('h2', {}, 'Ostatní'),
-      h('button', { onclick: state.demo ? endDemo : startDemo }, state.demo ? 'Ukončit ukázku' : 'Prohlédnout ukázku'),
-      !state.demo && state.list.length > 0 && h('button', { className: 'danger', onclick: () => confirmSheet('Smazat všechna data?', 'Pohyby i naučené kategorie z telefonu zmizí. Vrátíš je jen ze zálohy.', 'Smazat všechno', async () => {
+  const item = (look, name, detail, onclick, cls = '') => h('button', { className: `row ${cls}`, onclick }, badge(look), h('span', { className: 'what wrap' }, h('b', {}, name), detail && h('small', {}, detail)), icon('chevron-right'));
+  const grey = '#6b7280';
+  return [h('main', {}, demoBar(), h('h1', { className: 'title' }, 'Více'),
+    card('Výpisy', null,
+      item({ icon: 'upload', color: '#0f8f63' }, 'Nahrát výpisy', 'Revolut (Excel) nebo spořitelna (CSV), i víc najednou', pickFiles),
+      item({ icon: 'circle-question-mark', color: '#2b78e4' }, 'Kde výpis najdu', '', helpSheet)),
+    card('Data v telefonu', null,
+      item({ icon: 'download', color: '#7a56e0' }, 'Uložit zálohu', state.settings.lastBackup ? `Naposledy ${new Date(state.settings.lastBackup).toLocaleDateString('cs-CZ')}` : 'Zatím žádná záloha', backup),
+      item({ icon: 'repeat', color: '#0f93a6' }, 'Obnovit ze zálohy', '', () => (state.demo ? toast('Nejdřív ukonči ukázku.') : restore())),
+      !state.demo && state.list.length > 0 && item({ icon: 'trash-2', color: '#d03840' }, 'Smazat všechna data', '', () => confirmSheet('Smazat všechna data?', 'Pohyby, rozpočty i naučené kategorie z telefonu zmizí. Vrátíš je jen ze zálohy.', 'Smazat všechno', async () => {
         await store.replaceAll([], {});
         Object.assign(state, { list: [], settings: {} });
-      }) }, 'Smazat všechna data')))];
+      }))),
+    h('p', { className: 'foot' }, 'Smazáním ikony z plochy smažeš i data. Předtím si vždy ulož zálohu.'),
+    card('Nastavení', null,
+      item({ icon: 'user', color: grey }, 'Moje jméno', state.settings.ownName || 'Pozná převody mezi tvými účty', nameSheet),
+      item({ icon: 'play', color: '#c07d00' }, state.demo ? 'Ukončit ukázku' : 'Prohlédnout ukázku', '', state.demo ? endDemo : startDemo)),
+    h('p', { className: 'foot' }, state.demo ? 'Ukázka počítá s vymyšlenými kurzy.' : last ? `Kurzy ČNB z ${asDate(last).toLocaleDateString('cs-CZ')}` : 'Kurzy ČNB se zatím nenačetly.'))];
+}
+const helpSheet = () => openSheet('Kde výpis najdu', { cancel: 'Zavřít' },
+  h('div', { className: 'help' }, h('h3', {}, 'Revolut'), h('ol', {}, ['Otevři Účty a vyber měnu.', 'Klepni na Více a pak Výpis.', 'Zvol období a formát Excel.', 'Ulož soubor a zopakuj pro další měny.'].map((x) => h('li', {}, x))),
+    h('h3', {}, 'Česká spořitelna'), h('ol', {}, ['Přihlas se do George na webu.', 'Otevři historii účtu.', 'Exportuj seznam transakcí do CSV.'].map((x) => h('li', {}, x)))),
+  h('button', { className: 'primary', onclick: () => { closeSheet(); pickFiles(); } }, 'Vybrat soubory'));
+function nameSheet() {
+  const input = h('input', { id: 'own', autocomplete: 'name', placeholder: 'Jméno a příjmení', 'aria-label': 'Jméno a příjmení', value: state.settings.ownName || '' });
+  openSheet('Moje jméno', { done: async () => {
+    const ownName = input.value.trim();
+    const changed = state.demo ? [] : state.list.filter((t) => ['ostatni', 'prijem'].includes(t.category) && categorize(t, state.settings.rules, ownName) === 'prevod');
+    const before = changed.map((t) => t.category);
+    changed.forEach((t) => (t.category = 'prevod'));
+    const old = state.settings;
+    state.settings = { ...old, ownName };
+    if (!await persist(changed, true)) { state.settings = old; changed.forEach((t, i) => (t.category = before[i])); return; }
+    closeSheet();
+    if (changed.length) toast(`Označeno jako převod: ${changed.length}`);
+    render();
+  } }, h('div', { className: 'details' }, h('label', {}, icon('user'), input)), h('p', { className: 'foot' }, 'Platby na tohle jméno se berou jako převod mezi vlastními účty, ne jako útrata.'));
 }
 
 // ---------- ukázka ----------
 let real;
 function startDemo() {
   real = { list: state.list, settings: state.settings, convert: state.convert };
-  Object.assign(state, { demo: true, list: demoTransactions(localToday()), settings: {}, convert: makeConverter(DEMO_RATES) });
-  go({ view: 'prehled', month: monthOf(localToday()), category: '', query: '' });
+  Object.assign(state, { demo: true, list: demoTransactions(localToday()), settings: { budgets: DEMO_BUDGETS }, convert: makeConverter(DEMO_RATES), scroll: {} });
+  go({ view: 'prehled', month: monthOf(localToday()), category: '', account: '', query: '' });
 }
 function endDemo() {
-  Object.assign(state, real, { demo: false });
-  go({ view: 'prehled', month: monthOf(localToday()), category: '', query: '' });
+  Object.assign(state, real, { demo: false, scroll: {} });
+  go({ view: 'prehled', month: monthOf(localToday()), category: '', account: '', query: '' });
 }
 
 // ---------- vykreslení ----------
-function go(change) {
+const VIEWS = { prehled: [overview, 'Přehled', 'chart-pie'], pohyby: [movements, 'Pohyby', 'list'], rozpocty: [budgets, 'Rozpočty', 'target'], vice: [more, 'Více', 'ellipsis'] };
+function go(change, direction = '') {
   const moved = change.view && change.view !== state.view;
-  Object.assign(state, change, { shown: 150 });
-  render();
-  if (moved) scrollTo(0, 0);
+  if (moved) state.scroll[state.view] = scrollY;
+  const update = () => {
+    Object.assign(state, change);
+    render();
+    if (moved) scrollTo(0, state.scroll[state.view] || 0);
+  };
+  if ((moved || direction) && document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    document.documentElement.dataset.move = direction || 'fade';
+    document.startViewTransition(update);
+  } else update();
 }
-const VIEWS = { prehled: overview, pohyby: movements, data: dataView };
 function render() {
-  $('app').replaceChildren(...VIEWS[state.view]().filter(Boolean));
-  const tab = (view, label) => h('button', { 'aria-current': state.view === view ? 'page' : null, onclick: () => go({ view, category: '', query: '' }) }, label);
-  $('nav').replaceChildren(tab('prehled', 'Přehled'), tab('pohyby', 'Pohyby'), h('button', { className: 'add', onclick: () => manualSheet() }, 'Přidat'), tab('data', 'Výpisy'));
+  $('app').replaceChildren(...VIEWS[state.view][0]().filter(Boolean));
+  $('nav').replaceChildren(...Object.entries(VIEWS).map(([id, [, text, name]]) => h('button', { 'aria-current': state.view === id ? 'page' : null, onclick: () => (state.view === id ? scrollTo({ top: 0, behavior: 'smooth' }) : go({ view: id })) }, icon(name), h('span', {}, text))));
 }
 
 async function start() {
+  $('add').append(icon('plus'));
+  $('add').addEventListener('click', () => manualSheet());
   try {
-    Object.assign(state, await store.loadAll().then(({ transactions, settings }) => ({ list: transactions, settings })));
+    const { transactions, settings } = await store.loadAll();
+    Object.assign(state, { list: transactions, settings });
   } catch (e) {
     console.error(e);
-    $('app').replaceChildren(h('main', { className: 'list' }, h('h1', {}, 'Data se nepodařilo otevřít'), h('p', {}, 'Zavři aplikaci a otevři ji znovu. V anonymním okně fungovat nemusí.')));
+    $('app').replaceChildren(h('main', {}, h('h1', { className: 'title' }, 'Data se nepodařilo otevřít'), h('p', {}, 'Zavři aplikaci a otevři ji znovu. V anonymním okně fungovat nemusí.')));
     return;
   }
-  state.convert = makeConverter({});
   render();
   try {
     const response = await fetch('data/rates.json');
@@ -418,8 +617,10 @@ async function start() {
   } catch (e) { console.warn('Kurzy nejsou dostupné', e); }
   const convert = makeConverter(state.rates);
   if (state.demo) real.convert = convert; else state.convert = convert;
-  if (!$('sheet').open && state.view !== 'data') render();
+  render();
 }
 $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) closeSheet(); });
+$('sheet').addEventListener('cancel', (e) => { e.preventDefault(); closeSheet(); });
+document.addEventListener('touchstart', () => {}, { passive: true }); // iOS bez toho nepoužije :active
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn(e));
 start();

@@ -5,7 +5,7 @@ import { readTable } from '../lib/table.js';
 import { readStatement, parseAmount, parseDate } from '../lib/statement.js';
 import { categorize, ruleKey } from '../lib/categories.js';
 import { parseCnbYear, makeConverter } from '../lib/rates.js';
-import { summarize, compareToPrevious, shiftMonth } from '../lib/summary.js';
+import { summarize, compareToPrevious, shiftMonth, cumulative, daysLeft } from '../lib/summary.js';
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const EN = `Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance
@@ -133,4 +133,11 @@ test('převod na vlastní jméno není útrata', () => {
   assert.equal(categorize(tx, {}, 'Jan Novák'), 'prevod');
   assert.equal(categorize(tx, {}, 'Jana Nováková'), 'ostatni');
   assert.equal(categorize(tx, {}, ''), 'ostatni');
+});
+
+test('průběh měsíce a zbývající dny', () => {
+  const t = (date, amount, category) => ({ date, amount, category, currency: 'CZK' });
+  const line = cumulative([t('2026-02-01', -100, 'jidlo'), t('2026-02-03', -50, 'jidlo'), t('2026-02-03', -900, 'prevod')], '2026-02', (a) => a, 4);
+  assert.deepEqual(line, [100, 100, 150, 150]);
+  assert.equal(daysLeft('2026-02-28'), 1);
 });
