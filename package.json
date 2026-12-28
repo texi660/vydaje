@@ -1,0 +1,9 @@
+{
+  "name": "vydaje",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "npx http-server -c-1 -p 8080 ."
+  }
+}
