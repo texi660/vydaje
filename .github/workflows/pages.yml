@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm ci
       - run: npm test
       - name: Stáhnout kurzy ČNB
         run: node tools/fetch-rates.js || echo "::warning::Kurzy se nepodařilo stáhnout, zůstávají poslední známé."

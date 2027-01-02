@@ -246,3 +246,15 @@ dialog header .strong { text-align: right; font-weight: 700; }
 @media (max-height: 740px) { .keys button { min-height: 44px; } .amount { min-height: 64px; } .grid .badge { width: 40px; height: 40px; } .grid button { padding: 4px 0; } }
 @media (prefers-reduced-motion: reduce) { *, ::backdrop { animation: none !important; transition: none !important; } }
 @media (prefers-reduced-transparency: reduce) { #nav { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; } }
+
+/* synchronizace */
+.foot.bad { color: var(--bad); }
+.foot:empty { display: none; }
+.primary:disabled { opacity: .6; }
+.key { display: block; white-space: normal; margin: 14px 0 4px; padding: 16px; border-radius: 20px; background: var(--bg); text-align: center; font-size: 20px; line-height: 1.5; font-weight: 600; letter-spacing: .04em; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all; }
+.facts { margin: 0; padding: 4px 16px; border-radius: 20px; background: var(--bg); }
+.facts div { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; }
+.facts div + div { border-top: 1px solid var(--line); }
+.facts dt { color: var(--soft); flex: none; }
+.facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.details.stack { grid-template-columns: 1fr; }

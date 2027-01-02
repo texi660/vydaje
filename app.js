@@ -6,6 +6,9 @@ import { summarize, compareToPrevious, shiftMonth, monthOf, cumulative, daysLeft
 import * as store from './lib/store.js';
 import { demoTransactions, DEMO_RATES, DEMO_BUDGETS } from './lib/demo.js';
 import { icon, svg } from './lib/icons.js';
+import { FIREBASE } from './lib/config.js';
+import { makeSync } from './lib/sync.js';
+import { makeSyncUi } from './lib/sync-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const localToday = () => {
@@ -69,14 +72,17 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($('toast').className = ''), 3500);
 }
-async function persist(changed = [], settings = false) {
+let writes = 0;
+async function persist(changed = [], settings = false, auto = false) {
   if (state.demo) return true;
+  writes++;
   try {
-    await store.save(changed, settings ? state.settings : undefined);
+    await store.save(changed, settings ? state.settings : undefined, auto);
+    cloud?.soon();
     return true;
   } catch (e) {
     console.error(e);
-    toast('Uložení se nepovedlo. Zkontroluj volné místo v telefonu.');
+    toast('Uložení se nepovedlo. Zkontroluj volné místo v zařízení.');
     return false;
   }
 }
@@ -122,7 +128,7 @@ function donut(s) {
 }
 
 function overview() {
-  if (!state.list.length) return [h('main', {}, h('h1', { className: 'title' }, 'Přehled'), welcome())];
+  if (!state.list.length) return [h('main', {}, h('h1', { className: 'title' }, 'Přehled'), cloud?.note(), welcome())];
   const today = localToday();
   const s = summarize(state.list, state.month, state.convert);
   const diff = compareToPrevious(state.list, state.month, today, state.convert);
@@ -141,7 +147,7 @@ function overview() {
     other.length > 0 && h('p', { className: 'muted' }, 'V útratě je i ', other.map(([c, v], i) => [i ? ' a ' : '', h('b', { className: 'num' }, money(v, c))])));
   swipe(hero, moveMonth);
 
-  return [h('main', {}, demoBar(), monthBar(), hero,
+  return [h('main', {}, demoBar(), monthBar(), cloud?.note(), hero,
     s.missingRate > 0 && h('p', { className: 'note' }, `V součtu chybí ${plural(s.missingRate, 'pohyb', 'pohyby', 'pohybů')} v cizí měně, protože zatím není kurz ČNB.`),
     needsBackup() && h('button', { className: 'note', onclick: backup }, 'Máš nezálohovaná data. ', h('b', {}, 'Zálohovat')),
     h('div', { className: 'accounts' }, accounts.map((id) => {
@@ -208,8 +214,9 @@ function halfYear(today) {
 const welcome = () => h('div', { className: 'welcome' },
   h('div', { className: 'cluster' }, ['jidlo', 'doprava', 'restaurace', 'zabava', 'cestovani'].map((id) => badge(byId[id], 'big'))),
   h('h2', {}, 'Zjisti, za co utrácíš'),
-  h('p', {}, 'Nahraj výpis z Revolutu nebo ze spořitelny. Data zůstanou jen v tomhle telefonu.'),
+  h('p', {}, 'Nahraj výpis z Revolutu nebo ze spořitelny. Data zůstanou ve tvých zařízeních.'),
   h('button', { className: 'primary', onclick: pickFiles }, 'Nahrát výpis'),
+  cloud && !cloud.on() && h('button', { className: 'plain', onclick: cloud.open }, 'Mám data na jiném zařízení'),
   h('button', { className: 'plain', onclick: startDemo }, 'Prohlédnout ukázku'));
 
 // ---------- pohyby ----------
@@ -406,7 +413,7 @@ function manualSheet(t) {
   openSheet(t ? 'Upravit' : 'Nový pohyb', { done: save, doneText: 'Uložit' }, kinds, h('div', { className: 'amount' }, pad.display, money3), slot,
     h('div', { className: 'details' }, h('label', {}, icon('pencil'), title), h('label', {}, icon('calendar'), date)), pad.keys,
     t && h('button', { className: 'plain bad', onclick: async () => {
-      if (!state.demo) { try { await store.remove(t.id); } catch { toast('Smazání se nepovedlo.'); return; } }
+      if (!state.demo) { try { writes++; await store.remove(t.id); cloud?.soon(); } catch { toast('Smazání se nepovedlo.'); return; } }
       state.list = state.list.filter((x) => x.id !== t.id);
       closeSheet();
       render();
@@ -477,8 +484,9 @@ async function importFiles(files) {
   if (added.length) {
     const before = state.settings;
     state.settings = { ...before, lastImport: Date.now() };
-    if (!await persist(added, true)) { state.settings = before; return; }
-    state.list = [...state.list, ...added];
+    if (!await persist(added, true, true)) { state.settings = before; return; }
+    const have = new Set(state.list.map((t) => t.id)); // mezitím mohla doběhnout synchronizace
+    state.list = [...state.list, ...added.filter((t) => !have.has(t.id))];
     navigator.storage?.persist?.();
     go({ view: 'prehled', month: monthOf(added.reduce((m, t) => (t.date > m ? t.date : m), '')) });
   }
@@ -511,18 +519,32 @@ const restore = () => picker('.json,application/json', false, async ([file]) => 
     const ok = (t) => t && typeof t.id === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && typeof t.time === 'string' && Number.isInteger(t.amount) && typeof t.title === 'string' && /^[A-Z]{3}$/.test(t.currency) && byId[t.category] && ACCOUNTS[t.source];
     if (data.app !== 'vydaje' || !Array.isArray(data.transactions) || !data.transactions.every(ok)) throw new Error('tvar');
   } catch { toast('Tohle není záloha z téhle aplikace.'); return; }
-  confirmSheet('Obnovit zálohu?', `V záloze je ${plural(data.transactions.length, 'pohyb', 'pohyby', 'pohybů')}. Nahradí všechno, co je teď v telefonu (${plural(state.list.length, 'pohyb', 'pohyby', 'pohybů')}).`, 'Obnovit', async () => {
+  confirmSheet('Obnovit zálohu?', `V záloze je ${plural(data.transactions.length, 'pohyb', 'pohyby', 'pohybů')}. Nahradí všechno, co je teď v aplikaci (${plural(state.list.length, 'pohyb', 'pohyby', 'pohybů')})${cloud?.on() ? ', a to na všech připojených zařízeních' : ''}.`, 'Obnovit', async () => {
     const settings = { ...data.settings, lastBackup: Date.now() };
-    await store.replaceAll(data.transactions, settings);
-    Object.assign(state, { list: data.transactions, settings });
+    await replace(data.transactions, settings, cloud?.on());
   });
 });
-function confirmSheet(title, text, action, run) {
+async function replace(transactions, settings, everywhere) {
+  writes++;
+  await store.replaceAll(transactions, settings, everywhere);
+  Object.assign(state, { list: transactions, settings });
+  cloud?.soon();
+}
+function confirmSheet(title, text, action, run, ...extra) {
   openSheet(title, {}, h('p', { className: 'question' }, text), h('button', { className: 'primary danger', onclick: async () => {
     try { await run(); toast('Hotovo'); } catch (e) { console.error(e); toast('Nepovedlo se to, data zůstala beze změny.'); }
     closeSheet();
     render();
-  } }, action));
+  } }, action), ...extra);
+}
+function wipeSheet() {
+  const everywhere = cloud?.on();
+  confirmSheet('Smazat všechna data?', `Pohyby, rozpočty i naučené kategorie zmizí${everywhere ? ' ze všech připojených zařízení' : ' z tohohle zařízení'}. Vrátíš je jen ze zálohy.`, everywhere ? 'Smazat všude' : 'Smazat všechno', () => replace([], {}, everywhere),
+    everywhere && h('button', { className: 'plain bad', onclick: async () => {
+      try { await cloud.disconnect(); await replace([], {}, false); toast('Smazáno v tomhle zařízení'); } catch (e) { console.error(e); toast('Smazání se nepovedlo.'); }
+      closeSheet();
+      render();
+    } }, 'Smazat jen tady a odpojit'));
 }
 
 // ---------- více ----------
@@ -534,14 +556,12 @@ function more() {
     card('Výpisy', null,
       item({ icon: 'upload', color: '#0f8f63' }, 'Nahrát výpisy', 'Revolut (Excel) nebo spořitelna (CSV), i víc najednou', pickFiles),
       item({ icon: 'circle-question-mark', color: '#2b78e4' }, 'Kde výpis najdu', '', helpSheet)),
-    card('Data v telefonu', null,
+    cloud && card('Synchronizace', null, item({ icon: 'cloud', color: '#3b5bdb' }, ...cloud.row(), () => (state.demo ? toast('Nejdřív ukonči ukázku.') : cloud.open()))),
+    card('Data v zařízení', null,
       item({ icon: 'download', color: '#7a56e0' }, 'Uložit zálohu', state.settings.lastBackup ? `Naposledy ${new Date(state.settings.lastBackup).toLocaleDateString('cs-CZ')}` : 'Zatím žádná záloha', backup),
       item({ icon: 'repeat', color: '#0f93a6' }, 'Obnovit ze zálohy', '', () => (state.demo ? toast('Nejdřív ukonči ukázku.') : restore())),
-      !state.demo && state.list.length > 0 && item({ icon: 'trash-2', color: '#d03840' }, 'Smazat všechna data', '', () => confirmSheet('Smazat všechna data?', 'Pohyby, rozpočty i naučené kategorie z telefonu zmizí. Vrátíš je jen ze zálohy.', 'Smazat všechno', async () => {
-        await store.replaceAll([], {});
-        Object.assign(state, { list: [], settings: {} });
-      }))),
-    h('p', { className: 'foot' }, 'Smazáním ikony z plochy smažeš i data. Předtím si vždy ulož zálohu.'),
+      !state.demo && state.list.length > 0 && item({ icon: 'trash-2', color: '#d03840' }, 'Smazat všechna data', '', wipeSheet)),
+    h('p', { className: 'foot' }, cloud?.on() ? 'I se synchronizací si občas ulož zálohu. Pomůže, když přijdeš o šifrovací klíč.' : 'Smazáním ikony z plochy smažeš i data. Předtím si vždy ulož zálohu.'),
     card('Nastavení', null,
       item({ icon: 'user', color: grey }, 'Moje jméno', state.settings.ownName || 'Pozná převody mezi tvými účty', nameSheet),
       item({ icon: 'play', color: '#c07d00' }, state.demo ? 'Ukončit ukázku' : 'Prohlédnout ukázku', '', state.demo ? endDemo : startDemo)),
@@ -577,6 +597,25 @@ function startDemo() {
 function endDemo() {
   Object.assign(state, real, { demo: false, scroll: {} });
   go({ view: 'prehled', month: monthOf(localToday()), category: '', account: '', query: '' });
+  cloud?.soon();
+}
+
+// ---------- synchronizace ----------
+const cloud = FIREBASE.projectId ? makeSyncUi({
+  sync: makeSync(FIREBASE, store), store, h, icon, openSheet, closeSheet, confirmSheet, toast, plural,
+  paused: () => state.demo, refresh, redraw: () => { if (state.view === 'vice' || state.view === 'prehled') render(); },
+}) : null;
+// Načte do paměti, co přinesla synchronizace. Počká, až člověk dopíše nebo zavře panel.
+let refreshing;
+async function refresh() {
+  clearTimeout(refreshing);
+  const busy = () => $('sheet').open || document.activeElement?.id === 'search';
+  if (busy()) { refreshing = setTimeout(refresh, 700); return; }
+  const before = writes;
+  const { transactions, settings } = await store.loadAll();
+  if (before !== writes || busy()) { refreshing = setTimeout(refresh, 300); return; }
+  if (state.demo) Object.assign(real, { list: transactions, settings });
+  else { Object.assign(state, { list: transactions, settings }); render(); }
 }
 
 // ---------- vykreslení ----------
@@ -607,10 +646,11 @@ async function start() {
     Object.assign(state, { list: transactions, settings });
   } catch (e) {
     console.error(e);
-    $('app').replaceChildren(h('main', {}, h('h1', { className: 'title' }, 'Data se nepodařilo otevřít'), h('p', {}, 'Zavři aplikaci a otevři ji znovu. V anonymním okně fungovat nemusí.')));
+    $('app').replaceChildren(h('main', {}, h('h1', { className: 'title' }, 'Data se nepodařilo otevřít'), h('p', {}, 'Zavři všechna okna s aplikací a otevři ji znovu. V anonymním okně fungovat nemusí.')));
     return;
   }
   render();
+  cloud?.start();
   try {
     const response = await fetch('data/rates.json');
     if (response.ok) state.rates = await response.json();
