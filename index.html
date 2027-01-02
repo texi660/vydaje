@@ -19,8 +19,9 @@
 </head>
 <body>
 <div id="app"><noscript>Aplikace potřebuje zapnutý JavaScript.</noscript></div>
-<div id="dock"><nav id="nav" aria-label="Hlavní"></nav><button id="add" aria-label="Přidat pohyb"></button></div>
-<dialog id="sheet"></dialog>
+<div id="dock"><b id="brand">Výdaje</b><nav id="nav" aria-label="Hlavní"></nav><button id="add" aria-label="Přidat pohyb"></button><button id="sync"></button></div>
+<dialog id="sheet" tabindex="-1"></dialog>
+<div id="drop" hidden><p>Pusť výpis sem</p></div>
 <div id="toast" role="status" popover="manual"></div>
 <script type="module" src="app.js"></script>
 </body>
