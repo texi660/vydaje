@@ -285,3 +285,14 @@ test('náhodné změny na třech zařízeních skončí stejně', async () => {
   await same(a, b);
   await same(a, c);
 });
+
+test('potvrzení z fronty a „pokaždé se zeptat“ dorazí na druhé zařízení', async () => {
+  const { a, b } = await pair(async (d) => d.store.save([tx('1', { check: true }), tx('2', { title: 'Alza.cz', category: 'nakupy', check: true })], {}, true),
+    async (d) => d.store.save([tx('1', { check: true })], {}, true));
+  await wait();
+  await a.store.save([tx('1', { category: 'nakupy', check: false })], { rules: { 'out:lidl': 'nakupy', 'out:alza': 'ask' } });
+  await a.run(); await b.run();
+  await same(a, b);
+  assert.deepEqual((await b.list()).map((t) => [t.category, t.check]), [['nakupy', false], ['nakupy', true]]);
+  assert.equal((await b.settings()).rules['out:alza'], 'ask');
+});

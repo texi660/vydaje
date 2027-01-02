@@ -1,7 +1,7 @@
 // Nejdřív síť, aby se nová verze ukázala hned. Bez internetu nebo při pomalém spojení se použije uložená kopie.
-const CACHE = 'vydaje-3';
+const CACHE = 'vydaje-4';
 const FILES = ['./', 'app.js', 'styles.css', 'manifest.webmanifest', 'data/rates.json', 'icons/icon-180.png', 'icons/icon-192.png',
-  'lib/table.js', 'lib/statement.js', 'lib/categories.js', 'lib/rates.js', 'lib/summary.js', 'lib/store.js', 'lib/demo.js', 'lib/icons.js',
+  'lib/table.js', 'lib/statement.js', 'lib/categories.js', 'lib/rates.js', 'lib/summary.js', 'lib/report.js', 'lib/store.js', 'lib/demo.js', 'lib/icons.js',
   'lib/config.js', 'lib/vault.js', 'lib/merge.js', 'lib/sync.js', 'lib/sync-ui.js'];
 
 self.addEventListener('install', (e) => {

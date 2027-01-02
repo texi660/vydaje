@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
 import { readTable } from '../lib/table.js';
 import { readStatement, parseAmount, parseDate } from '../lib/statement.js';
-import { categorize, ruleKey } from '../lib/categories.js';
+import { categorize, ruleKey, findRule, needsCheck, isWaiting, applyRules, checkGroups } from '../lib/categories.js';
+import { monthReport } from '../lib/report.js';
+import { demoTransactions, DEMO_RATES } from '../lib/demo.js';
 import { parseCnbYear, makeConverter } from '../lib/rates.js';
 import { summarize, compareToPrevious, shiftMonth, cumulative, daysLeft } from '../lib/summary.js';
 
@@ -140,4 +142,83 @@ test('průběh měsíce a zbývající dny', () => {
   const line = cumulative([t('2026-02-01', -100, 'jidlo'), t('2026-02-03', -50, 'jidlo'), t('2026-02-03', -900, 'prevod')], '2026-02', (a) => a, 4);
   assert.deepEqual(line, [100, 100, 150, 150]);
   assert.equal(daysLeft('2026-02-28'), 1);
+});
+
+const pay = (title, more = {}) => ({ id: title + Math.random(), title, amount: -10000, currency: 'CZK', hint: 'expense', source: 'revolut', date: '2026-12-01', time: '', note: '', ...more });
+
+test('oprava platí pro všechny pobočky, ale ne pro jiný podnik', () => {
+  const learn = (title, category) => ({ [ruleKey(pay(title))]: category });
+  assert.equal(categorize(pay('dm drogerie')), 'drogerie');
+  assert.equal(categorize(pay('dm drogerie markt Brno'), learn('dm drogerie', 'nakupy')), 'nakupy');
+  assert.equal(categorize(pay('dm-drogerie markt'), learn('DM DROGERIE 123', 'nakupy')), 'nakupy');
+  assert.equal(categorize(pay('LIDL 0456 BRNO'), learn('LIDL 0123 PRAHA', 'nakupy')), 'nakupy');
+  assert.equal(categorize(pay('Kocour Brno'), learn('Kocour', 'zabava')), 'zabava');
+  assert.equal(categorize(pay('Restaurace U Dvou přátel'), learn('Restaurace U Dvou koček', 'zabava')), 'restaurace');
+  assert.equal(categorize(pay('Hotel Praha'), learn('Hotel Wien Mitte', 'zabava')), 'cestovani');
+  assert.equal(categorize(pay('Hotel Praha'), learn('Hotel', 'zabava')), 'cestovani');
+  assert.equal(categorize(pay('Bolt Food'), learn('Bolt', 'zabava')), 'restaurace');
+  assert.equal(ruleKey(pay('Platba kartou')), null);
+});
+
+test('pravidla ze starší verze platí dál', () => {
+  assert.equal(categorize(pay('LIDL 0123 PRAHA'), { 'out:lidl praha': 'zabava' }), 'zabava');
+  assert.equal(categorize(pay('Restaurace U Dvou koček'), { 'out:restaurace u dvou': 'zabava' }), 'zabava');
+  assert.equal(categorize(pay('dm drogerie markt'), { 'out:dm drogerie': 'nakupy' }), 'nakupy');
+  assert.equal(findRule(pay('Lidl Brno'), { 'out:lidl': 'nakupy', 'out:lidl brno': 'zabava' }), 'out:lidl brno');
+});
+
+test('ptá se jen na nové obchody', () => {
+  const rules = { 'out:lidl': 'jidlo', 'out:alza': 'ask' };
+  assert.equal(needsCheck(pay('Lidl'), rules), false);
+  assert.equal(needsCheck(pay('Albert'), rules), true);
+  assert.equal(needsCheck(pay('Alza.cz'), rules), true);
+  assert.equal(needsCheck(pay('Lidl', { amount: 5000, hint: 'refund' }), rules), false);
+  assert.equal(categorize(pay('Lidl', { amount: 5000, hint: 'refund' }), { 'out:lidl': 'nakupy' }), 'nakupy');
+  for (const hint of ['transfer', 'cash', 'fee', 'salary']) assert.equal(needsCheck(pay('Cokoliv', { hint })), false);
+  assert.equal(needsCheck(pay('To Jan Novák'), {}, 'Jan Novák'), false);
+});
+
+test('fronta: skupiny podle obchodu, pokaždé se ptát po jedné platbě, staré pohyby jen nezařazené a drogerie', () => {
+  const list = [pay('Lidl', { check: true, category: 'jidlo' }), pay('LIDL 12 Brno', { check: true, category: 'jidlo' }),
+    pay('Alza.cz', { check: true, category: 'nakupy' }), pay('Alza.cz', { check: true, category: 'nakupy' }),
+    pay('Albert', { category: 'jidlo' }), pay('dm drogerie', { category: 'jidlo' }), pay('Neznámý', { category: 'ostatni' }),
+    pay('Jiný', { category: 'ostatni', check: false }), pay('Trh', { category: 'ostatni', source: 'rucne' })];
+  const groups = checkGroups(list, { 'out:alza': 'ask' });
+  assert.deepEqual(groups.map((g) => [g.list[0].title, g.list.length, g.category]).sort(), [['Alza.cz', 1, 'nakupy'], ['Alza.cz', 1, 'nakupy'], ['Lidl', 2, 'jidlo'], ['Neznámý', 1, null], ['dm drogerie', 1, 'drogerie']].sort());
+  assert.equal(groups[0].category, null);
+  const rules = { 'out:lidl': 'nakupy' };
+  assert.equal(isWaiting(list[0], rules), false);
+  assert.deepEqual(applyRules(list, rules).map((t) => t.category).slice(0, 3), ['nakupy', 'nakupy', 'nakupy']);
+  assert.equal(applyRules(list, rules)[4], list[4]);
+});
+
+test('shrnutí ukázkového prosince sedí s přehledem', () => {
+  const list = demoTransactions('2027-01-02');
+  const convert = makeConverter(DEMO_RATES);
+  const r = monthReport(list, '2026-12', convert);
+  const s = summarize(list, '2026-12', convert);
+  assert.equal(r.spent, s.spent);
+  assert.equal(r.compared, true);
+  assert.ok(r.changes.length);
+  for (const c of r.changes) { assert.equal(c.now, s.byCategory[c.id] || 0); assert.ok(Math.abs(c.diff) >= 50000 && c.reason.name); }
+  assert.ok(r.changes.filter((c) => c.diff > 0).length <= 3 && r.changes.filter((c) => c.diff < 0).length <= 1);
+});
+
+test('shrnutí: důvody, málo dat a chybějící výpis', () => {
+  const days = (m, rows, source = 'revolut') => rows.map(([d, title, amount, category]) => pay(title, { date: `2026-${m}-${d}`, amount: -amount, category, source }));
+  const usual = (m) => [...days(m, [['01', 'Lidl', 100000, 'jidlo'], ['14', 'Lidl', 100000, 'jidlo'], ['28', 'Lidl', 100000, 'jidlo'], ['05', 'Kino', 30000, 'zabava']]), ...days(m, [['03', 'ČEZ', 200000, 'bydleni']], 'sporitelna')];
+  const base = ['06', '07', '08'].flatMap(usual);
+  const plain = (a) => a;
+  const reason = (rows) => monthReport([...base, ...usual('09'), ...days('09', rows)], '2026-09', plain).changes[0].reason;
+  assert.deepEqual(monthReport([...base, ...usual('09')], '2026-09', plain).changes, []);
+  assert.equal(reason([['20', 'IKEA', 900000, 'bydleni']]).type, 'single');
+  assert.equal(reason([['20', 'Albert', 40000, 'jidlo'], ['21', 'Albert', 40000, 'jidlo'], ['22', 'Albert', 40000, 'jidlo']]).type, 'new');
+  const more = reason([['20', 'Lidl', 100000, 'jidlo'], ['21', 'Lidl', 100000, 'jidlo']]);
+  assert.deepEqual([more.type, more.count, more.usualCount], ['visits', 5, 3]);
+  assert.equal(monthReport([...base.slice(5), ...usual('09')], '2026-09', plain).compared, false);
+  const noBank = monthReport([...base, ...usual('09').slice(0, 4)], '2026-09', plain);
+  assert.deepEqual([noBank.compared, noBank.missing], [false, ['sporitelna']]);
+  const cut = monthReport([...base, ...usual('09').filter((t) => t.date < '2026-09-10')], '2026-09', plain);
+  assert.deepEqual(cut.missing, ['revolut']);
+  assert.equal(monthReport([], '2026-09', plain), null);
 });

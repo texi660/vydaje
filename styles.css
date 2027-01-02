@@ -1,7 +1,7 @@
 :root {
   color-scheme: light dark;
   --bg: #f3f4f6; --card: #fff; --ink: #111318; --soft: #646a76; --line: #eceef1; --fill: #e9ebef; --rest: #c3c8d1;
-  --accent: #0b8f63; --on-accent: #fff; --bad: #c9303a; --glass: rgb(255 255 255 / .78); --edge: rgb(255 255 255 / .9);
+  --accent: #0b8f63; --accent-fill: #0b8f63; --on-accent: #fff; --bad: #c9303a; --glass: rgb(255 255 255 / .78); --edge: rgb(255 255 255 / .9);
   --shadow: 0 8px 28px rgb(17 19 24 / .14), 0 1px 3px rgb(17 19 24 / .08);
   --top: env(safe-area-inset-top); --bottom: env(safe-area-inset-bottom);
 }
@@ -258,3 +258,19 @@ dialog header .strong { text-align: right; font-weight: 700; }
 .facts dt { color: var(--soft); flex: none; }
 .facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .details.stack { grid-template-columns: 1fr; }
+
+/* kontrola, naučené obchody, shrnutí */
+.check { border-radius: 24px; margin-top: 12px; padding: 14px 16px; }
+.check:active { background: var(--fill); }
+.check > .icon { color: var(--soft); width: 18px; }
+.back { display: inline-flex; align-items: center; gap: 2px; margin-left: -4px; }
+.back + .title { margin-top: 2px; }
+.pick { flex: 1; display: flex; align-items: center; gap: 12px; text-align: left; min-height: 44px; }
+.pick:active { opacity: .5; }
+.yes { flex: none; background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
+.static .round:not(.yes) { color: var(--soft); flex: none; }
+.stackof { display: grid; gap: 8px; }
+.sumup { padding: 16px 16px 10px; }
+.sumup b { font-weight: 650; }
+.sumup small { display: block; color: var(--soft); font-size: 14px; margin-top: 4px; }
+.sumup + .row { border-top: 1px solid var(--line); }
